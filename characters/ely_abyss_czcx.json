@@ -21,8 +21,8 @@
     "hud_miss_grace_s": 4.5,
     "support_interval_s": 30,
     "elysian_support": false,
-    "stage_skill": false,
-    "stage_skill_interval_s": 0,
+    "stage_skill": true,
+    "stage_skill_interval_s": 8,
     "ultimate": true,
     "ultimate_interval_s": 15,
     "star_ring": true,
@@ -43,7 +43,8 @@
     "switch_1": [1208, 147],
     "switch_2": [1203, 285],
     "ultimate": [1184, 466],
-    "star_ring": [905, 505],
+    "star_ring": [914, 565],
+    "stage_skill": [938, 424],
     "dodge": [1028, 649]
   }
 }

@@ -7,9 +7,12 @@ import numpy as np
 
 from agent.custom.action.AbyssTeamSelect import (
     TARGET_DYNAMIC_NODE,
+    is_team_built,
+    parse_team_levels,
     pick_best_recommended_row,
     resolve_captain_profile,
     row_owned_valkyrie_count,
+    team_suitability_score,
 )
 from agent.custom.action.Role.CharacterCombat import CharacterCombat
 from agent.custom.utils.CharacterProfiles import CHARACTER_PROFILES, MUMU_TOUCH_ACTIONS
@@ -176,7 +179,28 @@ class AbyssCombatTests(unittest.TestCase):
 
         role, variant, _ = resolve_captain_profile("未知隊長作為隊長時，啟動命運之輪 3/3")
         self.assertEqual((role, variant), ("通用队伍", "abyss_rotate"))
+
+        # 第一部流血隊（如蘇莎娜）無專屬配置時也應走三人輪切，確保輔助能切上來掛流血/脆弱
+        role, variant, _ = resolve_captain_profile("永不熄滅的熱情 全隊角色物理傷害提高22.0%；全隊對流血狀態下的敵人造成的全傷害提高24.0%")
+        self.assertEqual((role, variant), ("通用队伍", "abyss_rotate"))
         self.assertTrue(TARGET_DYNAMIC_NODE)
+
+    def test_level_parsing_and_built_team_scoring(self):
+        ocr_items = [
+            {"box": [430, 430, 70, 21], "text": "LV.80"},
+            {"box": [78, 430, 57, 23], "text": "LV.1"},
+            {"box": [250, 430, 70, 21], "text": "LV.80"},
+            {"box": [71, 515, 188, 27], "text": "永不凋零的誓約"},
+        ]
+        levels = parse_team_levels(ocr_items)
+        self.assertEqual(levels, [1, 80, 80])
+        self.assertFalse(is_team_built(levels))
+        self.assertTrue(is_team_built([80, 80, 80]))
+
+        # 全員滿等的第 2 隊應優先於含 LV.1 隊長的官方第 1 隊
+        unbuilt_rank1 = team_suitability_score(3, [1, 80, 80], False, rank_idx=0)
+        built_rank2 = team_suitability_score(3, [80, 80, 80], True, rank_idx=1)
+        self.assertGreater(built_rank2, unbuilt_rank1)
 
     def test_star_ring_ocr_gate_and_burst_phase_combo(self):
         combat = CharacterCombat()

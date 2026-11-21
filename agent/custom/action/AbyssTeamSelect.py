@@ -27,6 +27,52 @@ CAPTAIN_SKILL_ROI = [30, 430, 620, 190]
 DIALOG_CHECK_ROI = [200, 20, 960, 240]
 DIALOG_MARKERS = ("推荐阵容", "官方推荐", "完整度优先", "阵容完整度")
 TARGET_DYNAMIC_NODE = "超限空间战斗-推荐队伍动态"
+MIN_BUILT_LEVEL = 70
+MAX_TEAM_TRIALS = 5
+GENERIC_ROLES = ("通用角色", "通用队伍")
+
+
+def parse_team_levels(ocr_items) -> list[int]:
+    """從編隊介面 CAPTAIN_SKILL_ROI 的 OCR 結果由左至右解析出戰女武神等級。"""
+    hits = []
+    for item in ocr_items or ():
+        text = str(item.get("text", "") or "")
+        m = re.search(r"LV\s*\.?\s*(\d+)", text, re.IGNORECASE)
+        if not m:
+            continue
+        box = item.get("box", (0, 0, 0, 0))
+        cx = box[0] + box[2] / 2.0
+        hits.append((cx, int(m.group(1))))
+    hits.sort(key=lambda pair: pair[0])
+    return [lv for _, lv in hits[:3]]
+
+
+def is_team_built(levels: list[int], min_level: int = MIN_BUILT_LEVEL) -> bool:
+    """檢查隊伍是否已練滿（無低等未練角色；若未辨識到等級則不誤判淘汰）。"""
+    if not levels:
+        return True
+    return all(lv >= min_level for lv in levels)
+
+
+def team_suitability_score(
+    owned: int,
+    levels: list[int],
+    has_dedicated_profile: bool,
+    rank_idx: int,
+    min_level: int = MIN_BUILT_LEVEL,
+) -> tuple[int, int, int, int, int, int]:
+    """為候選推薦陣容評分：優先全員練度達標 > 隊長練度達標 > 擁有數 > 達標人數 > 專屬腳本 > 推薦順位。"""
+    all_built = 1 if is_team_built(levels, min_level) else 0
+    captain_built = 1 if (not levels or levels[0] >= min_level) else 0
+    built_count = sum(1 for lv in levels if lv >= min_level) if levels else owned
+    return (
+        all_built,
+        captain_built,
+        owned,
+        built_count,
+        1 if has_dedicated_profile else 0,
+        -rank_idx,
+    )
 
 
 def slot_has_unowned_banner(frame_bgr: np.ndarray, x0: int, x1: int, y0: int, y1: int) -> bool:
@@ -120,13 +166,9 @@ def resolve_captain_profile(captain_text: str, profiles: dict | None = None) -> 
             if hit:
                 return *hit, f"文本匹配角色 {role}"
 
-    # 3) 兜底：星之环/多人编队走通用三人轮切，否则走单C站场。
-    if any(marker in norm for marker in ("星之环", "命运之轮", "世界之星", "升华之理", "无存之仪", "天衍之杯", "3/3")):
-        fallback = _find_abyss_variant("通用队伍", catalog)
-        if fallback:
-            return *fallback, f"未见专属配置（{captain_name or '未知队长'}），使用通用轮切"
-    fallback = _find_abyss_variant("通用角色", catalog) or ("通用队伍", "abyss_rotate")
-    return *fallback, f"未见专属配置（{captain_name or '未知队长'}），使用通用兜底"
+    # 3) 兜底：深渊 3 人编队一律优先走通用三人轮切，确保辅助上场挂易伤/脆弱/异常状态。
+    fallback = _find_abyss_variant("通用队伍", catalog) or _find_abyss_variant("通用角色", catalog) or ("通用队伍", "abyss_rotate")
+    return *fallback, f"未见专属配置（{captain_name or '未知队长'}），使用通用三人轮切"
 
 
 class AbyssTeamSelect(CustomAction):
@@ -176,14 +218,9 @@ class AbyssTeamSelect(CustomAction):
         text = normalize(" ".join(i["text"] for i in dialog_items))
         return any(marker in text for marker in DIALOG_MARKERS)
 
-    def _run(self, context, params=None):
-        params = params or {}
-        target_node = params.get("target_node") or TARGET_DYNAMIC_NODE
-        stop_nodes = params.get("stop_nodes")
-        controller = context.tasker.controller
+    def _open_dialog(self, context, controller):
+        """打開「推薦陣容」彈窗並確保「完整度優先」為 OFF，回傳最新截圖（失敗回傳 None）。"""
         image = controller.post_screencap().wait().get()
-
-        # 若尚未打开「推荐阵容」弹窗，点右侧推荐头像区进入；兼容动画渐入延迟。
         if not self._dialog_open(context, image):
             self._click(context, *RECOMMEND_ENTRY_POINT, wait_s=1.2)
             for _ in range(2):
@@ -192,43 +229,116 @@ class AbyssTeamSelect(CustomAction):
                     break
                 time.sleep(0.6)
             else:
-                print("AbyssTeamSelect: 未能打开推荐阵容弹窗，沿用当前编队", flush=True)
-                return True
+                return None
 
-        # 确保「完整度优先」处于 OFF，保证按官方推荐顺序由上到下扫描。
         toggle_items = self._ocr(context, image, COMPLETENESS_TOGGLE_ROI)
         if any("ON" in i["text"].upper() for i in toggle_items):
             self._click(context, *COMPLETENESS_TOGGLE_POINT, wait_s=0.8)
             image = controller.post_screencap().wait().get()
+        return image
 
-        chosen = None
+    def _scan_candidates(self, context, controller, first_page_image):
+        """依官方推薦順序由上到下掃描前兩頁，回傳候選列表 [(owned, page, row_idx, apply_y, rank_idx)]。"""
+        candidates = []
+        image = first_page_image
+        rank_idx = 0
         for page in range(2):
-            ocr_items = self._ocr(context, image, [180, 190, 360, 410])
-            best = pick_best_recommended_row(image, ocr_items)
-            if best and best[0] == 3:
-                chosen = best
-                break
-            if best and (chosen is None or best[0] > chosen[0]):
-                chosen = best
-            if page == 0:
+            if page == 1:
                 controller.post_swipe(640, 520, 640, 260, 400).wait()
                 time.sleep(0.8)
                 image = controller.post_screencap().wait().get()
+            ocr_items = self._ocr(context, image, [180, 190, 360, 410])
+            for row_idx, (y0, y1), apply_y in RECOMMEND_ROWS:
+                owned = row_owned_valkyrie_count(image, ocr_items, y0, y1)
+                candidates.append((owned, page, row_idx, apply_y, rank_idx))
+                rank_idx += 1
+        # 先測 3/3 全擁有（維持官方排序），其次才考慮 2/3
+        candidates.sort(key=lambda item: (-item[0], item[4]))
+        return candidates
 
-        if chosen:
-            owned_count, apply_y, row_idx = chosen
-            print(f"AbyssTeamSelect: 选择第 {row_idx} 队（拥有女武神 {owned_count}/3），点击一键编队", flush=True)
-            self._click(context, APPLY_BTN_X, apply_y, wait_s=1.5)
-        else:
-            # 兜底关闭弹窗
-            self._click(context, 1110, 80, wait_s=1.0)
+    def _apply_candidate_row(self, context, controller, page: int, apply_y: int, current_page: int | None):
+        """確保彈窗開啟並切到指定頁後點擊該列「一鍵編隊」。"""
+        if current_page is None:
+            image = self._open_dialog(context, controller)
+            if image is None:
+                return False
+            current_page = 0
+        if page == 1 and current_page == 0:
+            controller.post_swipe(640, 520, 640, 260, 400).wait()
+            time.sleep(0.8)
+        elif page == 0 and current_page == 1:
+            controller.post_swipe(640, 260, 640, 520, 400).wait()
+            time.sleep(0.8)
+        self._click(context, APPLY_BTN_X, apply_y, wait_s=1.5)
+        return True
 
-        # 回到编队界面后读取「队长技能」区并切换对应战斗脚本。
+    def _inspect_applied_team(self, context, controller):
+        """讀取編隊介面的等級與隊長技能，回傳 (levels, role, variant, reason)。"""
         image = controller.post_screencap().wait().get()
         captain_items = self._ocr(context, image, CAPTAIN_SKILL_ROI)
+        levels = parse_team_levels(captain_items)
         captain_text = " ".join(i["text"] for i in captain_items)
         role, variant, reason = resolve_captain_profile(captain_text)
-        print(f"AbyssTeamSelect: 队长识别 -> {role}/{variant}（{reason}）", flush=True)
+        return levels, role, variant, reason
+
+    def _run(self, context, params=None):
+        params = params or {}
+        target_node = params.get("target_node") or TARGET_DYNAMIC_NODE
+        stop_nodes = params.get("stop_nodes")
+        min_level = int(params.get("min_level", MIN_BUILT_LEVEL))
+        controller = context.tasker.controller
+
+        first_page_image = self._open_dialog(context, controller)
+        if first_page_image is None:
+            print("AbyssTeamSelect: 未能打开推荐阵容弹窗，沿用当前编队", flush=True)
+            levels, role, variant, reason = self._inspect_applied_team(context, controller)
+        else:
+            candidates = self._scan_candidates(context, controller, first_page_image)
+            # 掃描完後目前停在 page 1
+            current_page = 1
+            best = None
+            last_applied = None
+
+            for trial_idx, (owned, page, row_idx, apply_y, rank_idx) in enumerate(candidates[:MAX_TEAM_TRIALS]):
+                if owned <= 0:
+                    continue
+                if not self._apply_candidate_row(context, controller, page, apply_y, current_page):
+                    break
+                current_page = None  # 點擊一鍵編隊後彈窗已關閉
+                last_applied = (page, row_idx, apply_y)
+
+                levels, role, variant, reason = self._inspect_applied_team(context, controller)
+                has_dedicated = role not in GENERIC_ROLES
+                score = team_suitability_score(owned, levels, has_dedicated, rank_idx, min_level=min_level)
+                print(
+                    f"AbyssTeamSelect: 嘗試第 {page + 1} 頁第 {row_idx} 隊"
+                    f"（擁有 {owned}/3，等級 {levels}，隊長 {role}/{variant}）",
+                    flush=True,
+                )
+
+                record = (score, page, row_idx, apply_y, levels, role, variant, reason)
+                if best is None or score > best[0]:
+                    best = record
+
+                # 官方順序第一個 3/3 且全員練度達標的隊伍直接採用
+                if owned == 3 and is_team_built(levels, min_level=min_level):
+                    break
+
+            if best is not None:
+                _, b_page, b_row, b_apply_y, levels, role, variant, reason = best
+                if last_applied != (b_page, b_row, b_apply_y):
+                    print(
+                        f"AbyssTeamSelect: 切回最佳候選第 {b_page + 1} 頁第 {b_row} 隊（等級 {levels}）",
+                        flush=True,
+                    )
+                    self._apply_candidate_row(context, controller, b_page, b_apply_y, current_page)
+                    levels, role, variant, reason = self._inspect_applied_team(context, controller)
+            else:
+                # 兜底關閉彈窗並讀取當前編隊
+                self._click(context, 1110, 80, wait_s=1.0)
+                levels, role, variant, reason = self._inspect_applied_team(context, controller)
+
+        print(f"AbyssTeamSelect: 最終採用 -> {role}/{variant}，等級 {levels}（{reason}）", flush=True)
 
         action_param = {
             "character": role,
