@@ -6,13 +6,18 @@ import unittest
 import numpy as np
 
 from agent.custom.action.AbyssTeamSelect import (
+    DEFAULT_FALLBACK_PRESET,
     TARGET_DYNAMIC_NODE,
+    detail_has_missing_character,
+    detail_missing_weapon_count,
     is_team_built,
+    parse_row_completeness,
     parse_team_levels,
     pick_best_recommended_row,
     resolve_captain_profile,
     row_owned_valkyrie_count,
     team_suitability_score,
+    weapon_slot_has_unowned_banner,
 )
 from agent.custom.action.Role.CharacterCombat import CharacterCombat
 from agent.custom.utils.CharacterProfiles import CHARACTER_PROFILES, MUMU_TOUCH_ACTIONS
@@ -201,6 +206,60 @@ class AbyssCombatTests(unittest.TestCase):
         unbuilt_rank1 = team_suitability_score(3, [1, 80, 80], False, rank_idx=0)
         built_rank2 = team_suitability_score(3, [80, 80, 80], True, rank_idx=1)
         self.assertGreater(built_rank2, unbuilt_rank1)
+
+    def test_weapon_completeness_detection_and_fallback_preset(self):
+        # 1) 解析陣容完整度百分比
+        comp_ocr = [
+            {"box": [830, 270, 55, 22], "text": "95%"},
+            {"box": [830, 400, 65, 22], "text": "100%"},
+            {"box": [830, 530, 55, 22], "text": "80%"},
+        ]
+        self.assertEqual(parse_row_completeness(comp_ocr, 200, 315), 95)
+        self.assertEqual(parse_row_completeness(comp_ocr, 330, 445), 100)
+        self.assertEqual(parse_row_completeness(comp_ocr, 460, 575), 80)
+
+        # 2) 「陣容查看」彈窗內第 3 位武器格出現 #FFDF4D (BGR: 77, 223, 255) 未擁有橫條 -> 偵測缺 1 把武器
+        detail_img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        detail_img[468:486, 545:638] = [77, 223, 255]
+        self.assertFalse(weapon_slot_has_unowned_banner(detail_img, 140, 250))
+        self.assertFalse(weapon_slot_has_unowned_banner(detail_img, 285, 395))
+        self.assertTrue(weapon_slot_has_unowned_banner(detail_img, 430, 540))
+        self.assertEqual(detail_missing_weapon_count(detail_img, []), 1)
+
+        # 3) 純 OCR 亦能命中「未擁有」武器與角色
+        blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+        self.assertEqual(
+            detail_missing_weapon_count(blank, [{"box": [560, 320, 60, 20], "text": "未擁有"}]),
+            1,
+        )
+        self.assertTrue(detail_has_missing_character([{"box": [200, 200, 60, 20], "text": "未擁有"}]))
+        self.assertFalse(detail_has_missing_character([{"box": [200, 200, 60, 20], "text": "死生之律者"}]))
+
+        # 4) 所有推薦陣容皆缺武器或角色時，應回退至預設編隊（預設 K隊：時序之律者）並綁定時序腳本
+        from agent.custom.action.AbyssTeamSelect import AbyssTeamSelect
+
+        selector = AbyssTeamSelect()
+        overrides = []
+        selected_presets = []
+        selector._open_dialog = lambda _ctx, _ctrl: blank
+        selector._scan_candidates = lambda _ctx, _ctrl, _img, require_full_weapons=True: []
+        selector._select_fallback_preset = lambda _ctx, _ctrl, preset=DEFAULT_FALLBACK_PRESET: (
+            selected_presets.append(preset) or True
+        )
+        selector._inspect_applied_team = lambda _ctx, _ctrl: (
+            [80, 80, 80],
+            "时序之律者",
+            "abyss_bianli",
+            "精确匹配队长 时序之律者",
+        )
+        ctx = _FakeContext()
+        ctx.override_pipeline = lambda ov: overrides.append(ov)
+        self.assertTrue(selector._run(ctx, {}))
+        self.assertEqual(selected_presets, [DEFAULT_FALLBACK_PRESET])
+        self.assertEqual(len(overrides), 1)
+        param = overrides[0][TARGET_DYNAMIC_NODE]["action"]["param"]["custom_action_param"]
+        self.assertEqual(param["character"], "时序之律者")
+        self.assertEqual(param["variant"], "abyss_bianli")
 
     def test_star_ring_ocr_gate_and_burst_phase_combo(self):
         combat = CharacterCombat()

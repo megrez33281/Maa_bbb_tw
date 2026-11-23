@@ -21,14 +21,34 @@ RECOMMEND_ROWS = (
 )
 APPLY_BTN_X = 1010
 RECOMMEND_ENTRY_POINT = (790, 230)
+RECOMMEND_CLOSE_POINT = (1110, 80)
 COMPLETENESS_TOGGLE_ROI = [1010, 125, 140, 60]
 COMPLETENESS_TOGGLE_POINT = (1075, 155)
+ROW_COMPLETENESS_ROI = [600, 190, 320, 410]
+DETAIL_TRIGGER_X = 262
+DETAIL_CLOSE_POINT = (1169, 79)
+DETAIL_CHECK_ROI = [450, 40, 400, 80]
+DETAIL_DIALOG_MARKERS = ("阵容查看",)
+DETAIL_WEAPON_X = (545, 640)
+DETAIL_WEAPON_ROWS = (
+    (140, 250),
+    (285, 395),
+    (430, 540),
+)
+DETAIL_WEAPON_OCR_ROI = [535, 130, 115, 420]
+DETAIL_CHAR_OCR_ROI = [80, 130, 455, 420]
+PRESET_ENTRY_POINT = (486, 116)
+PRESET_CHECK_ROI = [900, 0, 380, 720]
+PRESET_LIST_ROI = [120, 50, 1040, 580]
+PRESET_USE_POINT = (1160, 680)
+PRESET_BACK_POINT = (120, 40)
+DEFAULT_FALLBACK_PRESET = "K隊"
 CAPTAIN_SKILL_ROI = [30, 430, 620, 190]
 DIALOG_CHECK_ROI = [200, 20, 960, 240]
 DIALOG_MARKERS = ("推荐阵容", "官方推荐", "完整度优先", "阵容完整度")
 TARGET_DYNAMIC_NODE = "超限空间战斗-推荐队伍动态"
 MIN_BUILT_LEVEL = 70
-MAX_TEAM_TRIALS = 5
+MAX_TEAM_TRIALS = 6
 GENERIC_ROLES = ("通用角色", "通用队伍")
 
 
@@ -112,6 +132,63 @@ def row_owned_valkyrie_count(frame_bgr: np.ndarray, ocr_items, y0: int, y1: int)
         if idx not in unowned and slot_has_unowned_banner(frame_bgr, x0, x1, y0, y1):
             unowned.add(idx)
     return 3 - len(unowned)
+
+
+def parse_row_completeness(ocr_items, y0: int, y1: int) -> int | None:
+    """解析該推薦列的「陣容完整度 XX%」，找不到則回傳 None。"""
+    for item in ocr_items or ():
+        box = item.get("box", (0, 0, 0, 0))
+        cy = box[1] + box[3] / 2.0
+        if not (y0 <= cy <= y1):
+            continue
+        m = re.search(r"(\d{1,3})\s*%", str(item.get("text", "") or ""))
+        if m:
+            val = int(m.group(1))
+            if 0 <= val <= 100:
+                return val
+    return None
+
+
+def weapon_slot_has_unowned_banner(frame_bgr: np.ndarray, y0: int, y1: int) -> bool:
+    """檢查「陣容查看」彈窗內單一武器格中央是否有亮黃色「未擁有」橫條（#FFDF4D）。"""
+    x0, x1 = DETAIL_WEAPON_X
+    mid = frame_bgr[y0 + 25:y0 + 70, x0:x1]
+    if mid.size == 0:
+        return False
+    b = mid[:, :, 0].astype(np.int16)
+    g = mid[:, :, 1].astype(np.int16)
+    r = mid[:, :, 2].astype(np.int16)
+    banner = (r >= 245) & (g >= 215) & (b <= 88)
+    row_widths = banner.sum(axis=1)
+    return int((row_widths >= 45).sum()) >= 6
+
+
+def detail_missing_weapon_count(frame_bgr: np.ndarray, ocr_items=None) -> int:
+    """統計「陣容查看」彈窗內前 3 位女武神的武器格中標記「未擁有」的數量。"""
+    missing_rows = set()
+    for item in ocr_items or ():
+        if "未拥有" not in to_simplified(item.get("text", "")):
+            continue
+        x, y, w, h = item.get("box", (0, 0, 0, 0))
+        cx = x + w / 2.0
+        cy = y + h / 2.0
+        if not (DETAIL_WEAPON_X[0] - 20 <= cx <= DETAIL_WEAPON_X[1] + 20):
+            continue
+        for idx, (y0, y1) in enumerate(DETAIL_WEAPON_ROWS):
+            if y0 <= cy <= y1:
+                missing_rows.add(idx)
+    for idx, (y0, y1) in enumerate(DETAIL_WEAPON_ROWS):
+        if idx not in missing_rows and weapon_slot_has_unowned_banner(frame_bgr, y0, y1):
+            missing_rows.add(idx)
+    return len(missing_rows)
+
+
+def detail_has_missing_character(ocr_items=None) -> bool:
+    """檢查「陣容查看」彈窗左側角色區是否出現「未擁有」文字。"""
+    for item in ocr_items or ():
+        if "未拥有" in to_simplified(item.get("text", "")):
+            return True
+    return False
 
 
 def pick_best_recommended_row(frame_bgr: np.ndarray, ocr_items=None):
@@ -219,7 +296,7 @@ class AbyssTeamSelect(CustomAction):
         return any(marker in text for marker in DIALOG_MARKERS)
 
     def _open_dialog(self, context, controller):
-        """打開「推薦陣容」彈窗並確保「完整度優先」為 OFF，回傳最新截圖（失敗回傳 None）。"""
+        """打開「推薦陣容」彈窗並確保「完整度優先」為 ON，回傳最新截圖（失敗回傳 None）。"""
         image = controller.post_screencap().wait().get()
         if not self._dialog_open(context, image):
             self._click(context, *RECOMMEND_ENTRY_POINT, wait_s=1.2)
@@ -232,13 +309,41 @@ class AbyssTeamSelect(CustomAction):
                 return None
 
         toggle_items = self._ocr(context, image, COMPLETENESS_TOGGLE_ROI)
-        if any("ON" in i["text"].upper() for i in toggle_items):
+        if any("OFF" in i["text"].upper() for i in toggle_items):
             self._click(context, *COMPLETENESS_TOGGLE_POINT, wait_s=0.8)
             image = controller.post_screencap().wait().get()
         return image
 
-    def _scan_candidates(self, context, controller, first_page_image):
-        """依官方推薦順序由上到下掃描前兩頁，回傳候選列表 [(owned, page, row_idx, apply_y, rank_idx)]。"""
+    def _close_dialog_if_open(self, context, controller):
+        """若「推薦陣容」彈窗仍開啟則點右上角 X 關閉。"""
+        image = controller.post_screencap().wait().get()
+        if self._dialog_open(context, image):
+            self._click(context, *RECOMMEND_CLOSE_POINT, wait_s=0.8)
+
+    def _detail_dialog_open(self, context, image) -> bool:
+        items = self._ocr(context, image, DETAIL_CHECK_ROI)
+        text = normalize(" ".join(i["text"] for i in items))
+        return any(marker in text for marker in DETAIL_DIALOG_MARKERS)
+
+    def _check_row_weapons_complete(self, context, controller, apply_y: int) -> tuple[bool, int]:
+        """點開該推薦列的「陣容查看」彈窗，確認 3 位女武神與 3 把武器皆無「未擁有」。"""
+        self._click(context, DETAIL_TRIGGER_X, apply_y, wait_s=1.0)
+        image = controller.post_screencap().wait().get()
+        if not self._detail_dialog_open(context, image):
+            time.sleep(0.5)
+            image = controller.post_screencap().wait().get()
+            if not self._detail_dialog_open(context, image):
+                return False, -1
+
+        weapon_ocr = self._ocr(context, image, DETAIL_WEAPON_OCR_ROI)
+        char_ocr = self._ocr(context, image, DETAIL_CHAR_OCR_ROI)
+        missing_weapons = detail_missing_weapon_count(image, weapon_ocr)
+        missing_char = detail_has_missing_character(char_ocr)
+        self._click(context, *DETAIL_CLOSE_POINT, wait_s=0.8)
+        return (missing_weapons == 0 and not missing_char), missing_weapons
+
+    def _scan_candidates(self, context, controller, first_page_image, require_full_weapons: bool = True):
+        """依「完整度優先 ON」順序掃描前兩頁，僅保留 3/3 角色與武器皆齊全的候選列。"""
         candidates = []
         image = first_page_image
         rank_idx = 0
@@ -248,12 +353,33 @@ class AbyssTeamSelect(CustomAction):
                 time.sleep(0.8)
                 image = controller.post_screencap().wait().get()
             ocr_items = self._ocr(context, image, [180, 190, 360, 410])
+            comp_items = self._ocr(context, image, ROW_COMPLETENESS_ROI)
             for row_idx, (y0, y1), apply_y in RECOMMEND_ROWS:
                 owned = row_owned_valkyrie_count(image, ocr_items, y0, y1)
-                candidates.append((owned, page, row_idx, apply_y, rank_idx))
+                completeness = parse_row_completeness(comp_items, y0, y1)
+                if owned < 3:
+                    print(
+                        f"AbyssTeamSelect: 第 {page + 1} 頁第 {row_idx} 隊缺角色（擁有 {owned}/3），跳過",
+                        flush=True,
+                    )
+                    rank_idx += 1
+                    continue
+
+                if require_full_weapons and completeness != 100:
+                    ok, missing_w = self._check_row_weapons_complete(context, controller, apply_y)
+                    if not ok:
+                        reason = f"缺 {missing_w} 把武器" if missing_w > 0 else "缺角色或無法確認裝備"
+                        print(
+                            f"AbyssTeamSelect: 第 {page + 1} 頁第 {row_idx} 隊（完整度 {completeness}%）{reason}，跳過",
+                            flush=True,
+                        )
+                        rank_idx += 1
+                        continue
+
+                candidates.append((owned, completeness if completeness is not None else -1, page, row_idx, apply_y, rank_idx))
                 rank_idx += 1
-        # 先測 3/3 全擁有（維持官方排序），其次才考慮 2/3
-        candidates.sort(key=lambda item: (-item[0], item[4]))
+
+        candidates.sort(key=lambda item: (-item[0], -item[1], item[5]))
         return candidates
 
     def _apply_candidate_row(self, context, controller, page: int, apply_y: int, current_page: int | None):
@@ -272,6 +398,34 @@ class AbyssTeamSelect(CustomAction):
         self._click(context, APPLY_BTN_X, apply_y, wait_s=1.5)
         return True
 
+    def _select_fallback_preset(self, context, controller, preset_name: str = DEFAULT_FALLBACK_PRESET) -> bool:
+        """從編隊介面點擊「預設隊伍」，捲動尋找並套用指定預設編隊（預設 K隊：時序之律者）。"""
+        target_key = compare_key(preset_name)
+        if not target_key:
+            return False
+
+        self._close_dialog_if_open(context, controller)
+        self._click(context, *PRESET_ENTRY_POINT, wait_s=1.2)
+
+        for swipe_idx in range(5):
+            image = controller.post_screencap().wait().get()
+            items = self._ocr(context, image, PRESET_LIST_ROI)
+            for item in items:
+                text_key = compare_key(item.get("text", ""))
+                if text_key == target_key:
+                    x, y, w, h = item["box"]
+                    self._click(context, int(x + w / 2 + 80), int(y + h / 2 + 70), wait_s=0.6)
+                    self._click(context, *PRESET_USE_POINT, wait_s=1.5)
+                    print(f"AbyssTeamSelect: 已切換至預設編隊「{preset_name}」", flush=True)
+                    return True
+            if swipe_idx < 4:
+                controller.post_swipe(640, 540, 640, 200, 450).wait()
+                time.sleep(0.8)
+
+        print(f"AbyssTeamSelect: 未能在預設隊伍中找到「{preset_name}」，返回沿用當前編隊", flush=True)
+        self._click(context, *PRESET_BACK_POINT, wait_s=1.0)
+        return False
+
     def _inspect_applied_team(self, context, controller):
         """讀取編隊介面的等級與隊長技能，回傳 (levels, role, variant, reason)。"""
         image = controller.post_screencap().wait().get()
@@ -286,33 +440,43 @@ class AbyssTeamSelect(CustomAction):
         target_node = params.get("target_node") or TARGET_DYNAMIC_NODE
         stop_nodes = params.get("stop_nodes")
         min_level = int(params.get("min_level", MIN_BUILT_LEVEL))
+        require_full_weapons = bool(params.get("require_full_weapons", True))
+        fallback_preset = str(params.get("fallback_preset") or DEFAULT_FALLBACK_PRESET)
         controller = context.tasker.controller
 
         first_page_image = self._open_dialog(context, controller)
         if first_page_image is None:
-            print("AbyssTeamSelect: 未能打开推荐阵容弹窗，沿用当前编队", flush=True)
+            print("AbyssTeamSelect: 未能打开推荐阵容弹窗，嘗試切換預設編隊", flush=True)
+            self._select_fallback_preset(context, controller, fallback_preset)
             levels, role, variant, reason = self._inspect_applied_team(context, controller)
         else:
-            candidates = self._scan_candidates(context, controller, first_page_image)
+            candidates = self._scan_candidates(
+                context, controller, first_page_image, require_full_weapons=require_full_weapons
+            )
             # 掃描完後目前停在 page 1
             current_page = 1
             best = None
             last_applied = None
 
-            for trial_idx, (owned, page, row_idx, apply_y, rank_idx) in enumerate(candidates[:MAX_TEAM_TRIALS]):
-                if owned <= 0:
-                    continue
+            for owned, completeness, page, row_idx, apply_y, rank_idx in candidates[:MAX_TEAM_TRIALS]:
                 if not self._apply_candidate_row(context, controller, page, apply_y, current_page):
                     break
                 current_page = None  # 點擊一鍵編隊後彈窗已關閉
                 last_applied = (page, row_idx, apply_y)
 
                 levels, role, variant, reason = self._inspect_applied_team(context, controller)
+                if not is_team_built(levels, min_level=min_level):
+                    print(
+                        f"AbyssTeamSelect: 第 {page + 1} 頁第 {row_idx} 隊練度不足（等級 {levels}），跳過",
+                        flush=True,
+                    )
+                    continue
+
                 has_dedicated = role not in GENERIC_ROLES
                 score = team_suitability_score(owned, levels, has_dedicated, rank_idx, min_level=min_level)
                 print(
-                    f"AbyssTeamSelect: 嘗試第 {page + 1} 頁第 {row_idx} 隊"
-                    f"（擁有 {owned}/3，等級 {levels}，隊長 {role}/{variant}）",
+                    f"AbyssTeamSelect: 候選合格第 {page + 1} 頁第 {row_idx} 隊"
+                    f"（擁有 3/3、武器齊全、完整度 {completeness}%、等級 {levels}、隊長 {role}/{variant}）",
                     flush=True,
                 )
 
@@ -320,7 +484,7 @@ class AbyssTeamSelect(CustomAction):
                 if best is None or score > best[0]:
                     best = record
 
-                # 官方順序第一個 3/3 且全員練度達標的隊伍直接採用
+                # 第一個角色＋武器皆齊全且練度達標的隊伍直接採用
                 if owned == 3 and is_team_built(levels, min_level=min_level):
                     break
 
@@ -334,8 +498,11 @@ class AbyssTeamSelect(CustomAction):
                     self._apply_candidate_row(context, controller, b_page, b_apply_y, current_page)
                     levels, role, variant, reason = self._inspect_applied_team(context, controller)
             else:
-                # 兜底關閉彈窗並讀取當前編隊
-                self._click(context, 1110, 80, wait_s=1.0)
+                print(
+                    f"AbyssTeamSelect: 無任何推薦陣容同時滿足「角色齊全＋武器齊全＋練度達標」，回退至預設編隊「{fallback_preset}」",
+                    flush=True,
+                )
+                self._select_fallback_preset(context, controller, fallback_preset)
                 levels, role, variant, reason = self._inspect_applied_team(context, controller)
 
         print(f"AbyssTeamSelect: 最終採用 -> {role}/{variant}，等級 {levels}（{reason}）", flush=True)
