@@ -99,6 +99,7 @@ class AbyssCombatTests(unittest.TestCase):
             ("次生银翼", "abyss_world"),
             ("爱愿妖精", "abyss_cup"),
             ("窈窕谍影", "abyss_wheel"),
+            ("孑遗千星", "abyss_oblivion"),
         ):
             profile = CHARACTER_PROFILES[role]["variants"][variant]
             self.assertEqual(profile.get("mode"), "abyss")
@@ -181,6 +182,13 @@ class AbyssCombatTests(unittest.TestCase):
 
         role, variant, _ = resolve_captain_profile("洛絲薇瑟的身分 3/3 隊長技能 窈窕諜影作為隊長時，啟動命運之輪")
         self.assertEqual((role, variant), ("窈窕谍影", "abyss_wheel"))
+
+        role, variant, _ = resolve_captain_profile("致友人們 3/3 隊長技能 孑遺千星作為隊長時，啟動無存之儀")
+        self.assertEqual((role, variant), ("孑遗千星", "abyss_oblivion"))
+
+        # 繁中 OCR 實測常把「孑」誤識為「子」
+        role, variant, _ = resolve_captain_profile("致友人們 3/3 隊長技能 子遺千星作為隊長時，啟動無存之儀")
+        self.assertEqual((role, variant), ("孑遗千星", "abyss_oblivion"))
 
         role, variant, _ = resolve_captain_profile("未知隊長作為隊長時，啟動命運之輪 3/3")
         self.assertEqual((role, variant), ("通用队伍", "abyss_rotate"))

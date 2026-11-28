@@ -214,6 +214,20 @@ def _find_abyss_variant(role: str, profiles: dict) -> tuple[str, str] | None:
     return None
 
 
+def _role_match_keys(role: str, profiles: dict) -> list[str]:
+    """收集角色主名與深淵配置宣告的 OCR 容錯別名（如 孑遺千星 -> 子遺千星）。"""
+    keys = [compare_key(role)]
+    variants = profiles.get(role, {}).get("variants", {})
+    for cfg in variants.values():
+        if cfg.get("mode") != "abyss":
+            continue
+        for alias in cfg.get("aliases") or ():
+            ak = compare_key(str(alias))
+            if ak and ak not in keys:
+                keys.append(ak)
+    return [k for k in keys if k]
+
+
 def resolve_captain_profile(captain_text: str, profiles: dict | None = None) -> tuple[str, str, str]:
     """根据编队界面的队长技描述匹配对应的深渊 CharacterCombat 脚本。"""
     catalog = profiles if profiles is not None else CHARACTER_PROFILES
@@ -229,18 +243,20 @@ def resolve_captain_profile(captain_text: str, profiles: dict | None = None) -> 
             return *direct, f"精确匹配队长 {captain_name}"
         cap_key = compare_key(captain_name)
         for role in catalog:
-            role_key = compare_key(role)
-            if role_key == cap_key or (cap_key and cap_key in role_key) or (role_key and role_key in cap_key):
-                hit = _find_abyss_variant(role, catalog)
-                if hit:
+            hit = _find_abyss_variant(role, catalog)
+            if not hit:
+                continue
+            for role_key in _role_match_keys(role, catalog):
+                if role_key == cap_key or (cap_key and cap_key in role_key) or (role_key and role_key in cap_key):
                     return *hit, f"模糊匹配队长 {captain_name} -> {role}"
 
-    # 2) 若队长句式未抽到名称，扫描整段文本中是否出现已有深渊配置的角色名。
+    # 2) 若队长句式未抽到名称，扫描整段文本中是否出现已有深渊配置的角色名或别名。
     for role in catalog:
-        role_key = compare_key(role)
-        if role_key and role_key in norm_key:
-            hit = _find_abyss_variant(role, catalog)
-            if hit:
+        hit = _find_abyss_variant(role, catalog)
+        if not hit:
+            continue
+        for role_key in _role_match_keys(role, catalog):
+            if role_key and role_key in norm_key:
                 return *hit, f"文本匹配角色 {role}"
 
     # 3) 兜底：深渊 3 人编队一律优先走通用三人轮切，确保辅助上场挂易伤/脆弱/异常状态。
