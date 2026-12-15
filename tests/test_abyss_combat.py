@@ -16,6 +16,7 @@ from agent.custom.action.AbyssTeamSelect import (
     pick_best_recommended_row,
     resolve_captain_profile,
     row_owned_valkyrie_count,
+    team_has_locked_slot,
     team_suitability_score,
     weapon_slot_has_unowned_banner,
 )
@@ -432,6 +433,151 @@ class AbyssCombatTests(unittest.TestCase):
         self.assertIn("记忆战场-讨伐模式-第二只怪", hub_next)
         self.assertIn("记忆战场-讨伐模式-第三只怪", hub_next)
         self.assertIn("记忆战场-出击目标", task_cfg["option"])
+
+    def test_team_has_locked_slot_and_arena_lock_fallbacks(self):
+        from agent.custom.action.AbyssTeamSelect import AbyssTeamSelect
+
+        self.assertTrue(team_has_locked_slot([{"text": "角色、裝備鎖定"}]))
+        self.assertTrue(team_has_locked_slot([{"text": "裝備鎖定"}]))
+        self.assertTrue(team_has_locked_slot([{"text": "已锁定"}]))
+        self.assertFalse(team_has_locked_slot([{"text": "LV.80"}, {"text": "預設隊伍"}]))
+
+        blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        # 1) 推薦陣容第 1 隊已鎖定時應跳過，改採第 2 隊未鎖定陣容
+        selector1 = AbyssTeamSelect()
+        applied1 = []
+        lock_states1 = iter([True, False])
+        selector1._open_dialog = lambda _ctx, _ctrl: blank
+        selector1._scan_candidates = lambda _ctx, _ctrl, _img, require_full_weapons=True: [
+            (3, 100, 0, 1, 253, 0),
+            (3, 95, 0, 2, 383, 1),
+        ]
+        selector1._apply_candidate_row = lambda _ctx, _ctrl, p, y, cur: (applied1.append((p, y)) or True)
+        selector1._inspect_applied_team = lambda _ctx, _ctrl: (
+            ([80, 80, 80], "窈窕谍影", "abyss_wheel", "ok")
+            if len(applied1) >= 2
+            else ([80, 80, 80], "时序之律者", "abyss_bianli", "locked")
+        )
+        selector1._is_current_team_locked = lambda _ctx, _ctrl, image=None: next(lock_states1)
+        overrides1 = []
+        ctx1 = _FakeContext()
+        ctx1.override_pipeline = lambda ov: overrides1.append(ov)
+        self.assertTrue(selector1._run(ctx1, {"target_node": "记忆战场战斗-推荐队伍动态"}))
+        self.assertEqual(applied1, [(0, 253), (0, 383)])
+        self.assertEqual(
+            overrides1[0]["记忆战场战斗-推荐队伍动态"]["action"]["param"]["custom_action_param"]["character"],
+            "窈窕谍影",
+        )
+
+        # 2) 預設 K隊 已鎖定時，應切換至 _select_unlocked_preset 找到的未鎖定預設編隊
+        selector2 = AbyssTeamSelect()
+        selector2._open_dialog = lambda _ctx, _ctrl: blank
+        selector2._scan_candidates = lambda _ctx, _ctrl, _img, require_full_weapons=True: []
+        selector2._select_fallback_preset = lambda _ctx, _ctrl, preset=DEFAULT_FALLBACK_PRESET: True
+        selector2._inspect_applied_team = lambda _ctx, _ctrl: ([80, 80, 80], "时序之律者", "abyss_bianli", "k")
+        lock_states2 = iter([True, False])
+        selector2._is_current_team_locked = lambda _ctx, _ctrl, image=None: next(lock_states2)
+        selector2._select_unlocked_preset = lambda _ctx, _ctrl, tried, min_lv: (
+            [80, 80, 80], "次生银翼", "abyss_world", "preset2"
+        )
+        overrides2 = []
+        ctx2 = _FakeContext()
+        ctx2.override_pipeline = lambda ov: overrides2.append(ov)
+        self.assertTrue(selector2._run(ctx2, {"target_node": "记忆战场战斗-推荐队伍动态"}))
+        self.assertEqual(
+            overrides2[0]["记忆战场战斗-推荐队伍动态"]["action"]["param"]["custom_action_param"]["character"],
+            "次生银翼",
+        )
+
+        # 3) 無未鎖定預設編隊時，放寬武器完整度重掃推薦陣容；若仍全鎖定則回傳 False 停止死循環
+        selector3 = AbyssTeamSelect()
+        scan_flags3 = []
+        selector3._open_dialog = lambda _ctx, _ctrl: blank
+        def fake_scan(_ctx, _ctrl, _img, require_full_weapons=True):
+            scan_flags3.append(require_full_weapons)
+            return [] if require_full_weapons else [(3, 80, 0, 1, 253, 0)]
+        selector3._scan_candidates = fake_scan
+        selector3._apply_candidate_row = lambda _ctx, _ctrl, p, y, cur: True
+        selector3._select_fallback_preset = lambda _ctx, _ctrl, preset=DEFAULT_FALLBACK_PRESET: True
+        selector3._select_unlocked_preset = lambda _ctx, _ctrl, tried, min_lv: None
+        selector3._inspect_applied_team = lambda _ctx, _ctrl: ([80, 80, 80], "真我·人之律者", "abyss_czcx", "rel")
+        lock_states3 = iter([True, False, False])
+        selector3._is_current_team_locked = lambda _ctx, _ctrl, image=None: next(lock_states3)
+        overrides3 = []
+        ctx3 = _FakeContext()
+        ctx3.override_pipeline = lambda ov: overrides3.append(ov)
+        self.assertTrue(selector3._run(ctx3, {"target_node": "记忆战场战斗-推荐队伍动态"}))
+        self.assertEqual(scan_flags3, [True, False])
+        self.assertEqual(
+            overrides3[0]["记忆战场战斗-推荐队伍动态"]["action"]["param"]["custom_action_param"]["character"],
+            "真我·人之律者",
+        )
+
+        # 4) 所有候選與預設都鎖定時應回傳 False 避免死循環
+        selector4 = AbyssTeamSelect()
+        selector4._open_dialog = lambda _ctx, _ctrl: blank
+        selector4._scan_candidates = lambda _ctx, _ctrl, _img, require_full_weapons=True: []
+        selector4._select_fallback_preset = lambda _ctx, _ctrl, preset=DEFAULT_FALLBACK_PRESET: True
+        selector4._select_unlocked_preset = lambda _ctx, _ctrl, tried, min_lv: None
+        selector4._inspect_applied_team = lambda _ctx, _ctrl: ([80, 80, 80], "时序之律者", "abyss_bianli", "k")
+        selector4._is_current_team_locked = lambda _ctx, _ctrl, image=None: True
+        ctx4 = _FakeContext()
+        ctx4.override_pipeline = lambda _ov: None
+        self.assertFalse(selector4._run(ctx4, {"target_node": "记忆战场战斗-推荐队伍动态"}))
+
+    def test_scan_candidates_rejects_low_completeness_and_missing_stigmata(self):
+        from agent.custom.action.AbyssTeamSelect import (
+            DETAIL_EQUIP_OCR_ROI,
+            MIN_COMPLETENESS,
+            AbyssTeamSelect,
+        )
+
+        self.assertEqual(MIN_COMPLETENESS, 90)
+        blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        # 1) 完整度 70%（< 90%）即使 3/3 角色擁有也應直接被 _scan_candidates 拒收
+        selector = AbyssTeamSelect()
+        ctrl = _FakeController()
+        ctrl.post_screencap = lambda: _FakeFuture(value=blank)
+        ctrl.post_swipe = lambda *args, **kwargs: _FakeFuture()
+
+        def fake_ocr(_ctx, _img, roi):
+            if roi == [600, 190, 320, 410]:
+                return [
+                    {"box": [850, 265, 50, 26], "text": "70%"},
+                    {"box": [850, 395, 50, 26], "text": "95%"},
+                    {"box": [850, 525, 50, 26], "text": "40%"},
+                ]
+            return []
+
+        selector._ocr = fake_ocr
+        detail_calls = []
+        selector._check_row_weapons_complete = lambda _c, _ctrl, apply_y: (detail_calls.append(apply_y) or (True, 0))
+        candidates = selector._scan_candidates(_FakeContext(), ctrl, blank, require_full_weapons=True)
+        # 僅 row 2 (95%) 應進候選，row 1 (70%) 與 row 3 (40%) 應直接拒收且不觸發 detail 檢查
+        self.assertEqual([(c[2], c[3]) for c in candidates], [(0, 2), (1, 2)])
+        self.assertEqual(detail_calls, [383, 383])
+
+        # 2) 「陣容查看」中聖痕欄 (x=700, 在 DETAIL_EQUIP_OCR_ROI 內) 出現「未擁有」時應回傳 False
+        selector2 = AbyssTeamSelect()
+        selector2._click = lambda *args, **kwargs: None
+        selector2._detail_dialog_open = lambda _c, _img: True
+
+        def fake_ocr_stigmata(_ctx, _img, roi):
+            if roi == DETAIL_EQUIP_OCR_ROI:
+                return [{"box": [700, 200, 52, 21], "text": "未擁有"}]
+            return []
+
+        selector2._ocr = fake_ocr_stigmata
+        ok_stig, _ = selector2._check_row_weapons_complete(_FakeContext(), ctrl, 383)
+        self.assertFalse(ok_stig)
+
+        # 3) 武器、角色與聖痕皆齊全時應回傳 True
+        selector2._ocr = lambda _ctx, _img, roi: []
+        ok_full, missing_w = selector2._check_row_weapons_complete(_FakeContext(), ctrl, 383)
+        self.assertTrue(ok_full)
+        self.assertEqual(missing_w, 0)
 
 
 if __name__ == "__main__":

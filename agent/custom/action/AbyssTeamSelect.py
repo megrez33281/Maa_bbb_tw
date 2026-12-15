@@ -36,12 +36,21 @@ DETAIL_WEAPON_ROWS = (
     (430, 540),
 )
 DETAIL_WEAPON_OCR_ROI = [535, 130, 115, 420]
+DETAIL_EQUIP_OCR_ROI = [535, 130, 580, 420]
 DETAIL_CHAR_OCR_ROI = [80, 130, 455, 420]
+MIN_COMPLETENESS = 90
 PRESET_ENTRY_POINT = (486, 116)
 PRESET_CHECK_ROI = [900, 0, 380, 720]
 PRESET_LIST_ROI = [120, 50, 1040, 580]
 PRESET_USE_POINT = (1160, 680)
 PRESET_BACK_POINT = (120, 40)
+PRESET_CARD_REGIONS = (
+    ((120, 55, 510, 225), (360, 185)),
+    ((630, 55, 510, 225), (860, 185)),
+    ((120, 285, 510, 225), (360, 415)),
+    ((630, 285, 510, 225), (860, 415)),
+)
+TEAM_LOCK_OCR_ROI = [35, 220, 540, 140]
 DEFAULT_FALLBACK_PRESET = "K隊"
 CAPTAIN_SKILL_ROI = [30, 430, 620, 190]
 DIALOG_CHECK_ROI = [200, 20, 960, 240]
@@ -72,6 +81,15 @@ def is_team_built(levels: list[int], min_level: int = MIN_BUILT_LEVEL) -> bool:
     if not levels:
         return True
     return all(lv >= min_level for lv in levels)
+
+
+def team_has_locked_slot(ocr_items) -> bool:
+    """檢查編隊角色區 OCR 是否包含記憶戰場「鎖定」提示（如「角色、裝備鎖定」）。"""
+    for item in ocr_items or ():
+        text = to_simplified(str(item.get("text", "") or ""))
+        if "锁定" in text:
+            return True
+    return False
 
 
 def team_suitability_score(
@@ -189,6 +207,11 @@ def detail_has_missing_character(ocr_items=None) -> bool:
         if "未拥有" in to_simplified(item.get("text", "")):
             return True
     return False
+
+
+def detail_has_missing_equipment(ocr_items=None) -> bool:
+    """檢查「陣容查看」彈窗武器與聖痕區是否出現任何「未擁有」文字。"""
+    return detail_has_missing_character(ocr_items)
 
 
 def pick_best_recommended_row(frame_bgr: np.ndarray, ocr_items=None):
@@ -352,14 +375,17 @@ class AbyssTeamSelect(CustomAction):
                 return False, -1
 
         weapon_ocr = self._ocr(context, image, DETAIL_WEAPON_OCR_ROI)
+        equip_ocr = self._ocr(context, image, DETAIL_EQUIP_OCR_ROI)
         char_ocr = self._ocr(context, image, DETAIL_CHAR_OCR_ROI)
         missing_weapons = detail_missing_weapon_count(image, weapon_ocr)
         missing_char = detail_has_missing_character(char_ocr)
+        missing_equip = detail_has_missing_equipment(equip_ocr)
         self._click(context, *DETAIL_CLOSE_POINT, wait_s=0.8)
-        return (missing_weapons == 0 and not missing_char), missing_weapons
+        return (missing_weapons == 0 and not missing_char and not missing_equip), missing_weapons
 
     def _scan_candidates(self, context, controller, first_page_image, require_full_weapons: bool = True):
-        """依「完整度優先 ON」順序掃描前兩頁，僅保留 3/3 角色與武器皆齊全的候選列。"""
+        """依「完整度優先 ON」順序掃描前兩頁，僅保留 3/3 角色與武器/聖痕皆齊全的候選列。"""
+        min_completeness = int(getattr(self, "_min_completeness", MIN_COMPLETENESS))
         candidates = []
         image = first_page_image
         rank_idx = 0
@@ -381,10 +407,18 @@ class AbyssTeamSelect(CustomAction):
                     rank_idx += 1
                     continue
 
+                if require_full_weapons and completeness is not None and completeness < min_completeness:
+                    print(
+                        f"AbyssTeamSelect: 第 {page + 1} 頁第 {row_idx} 隊完整度僅 {completeness}%（低於 {min_completeness}%），裝備/聖痕不全，跳過",
+                        flush=True,
+                    )
+                    rank_idx += 1
+                    continue
+
                 if require_full_weapons and completeness != 100:
                     ok, missing_w = self._check_row_weapons_complete(context, controller, apply_y)
                     if not ok:
-                        reason = f"缺 {missing_w} 把武器" if missing_w > 0 else "缺角色或無法確認裝備"
+                        reason = f"缺 {missing_w} 把武器" if missing_w > 0 else "缺角色或聖痕/裝備不全"
                         print(
                             f"AbyssTeamSelect: 第 {page + 1} 頁第 {row_idx} 隊（完整度 {completeness}%）{reason}，跳過",
                             flush=True,
@@ -451,75 +485,254 @@ class AbyssTeamSelect(CustomAction):
         role, variant, reason = resolve_captain_profile(captain_text)
         return levels, role, variant, reason
 
+    def _is_current_team_locked(self, context, controller, image=None) -> bool:
+        """檢查目前編隊是否存在記憶戰場「角色、裝備鎖定」標記。"""
+        if image is None:
+            image = controller.post_screencap().wait().get()
+        if not isinstance(image, np.ndarray):
+            return False
+        lock_items = self._ocr(context, image, TEAM_LOCK_OCR_ROI)
+        return team_has_locked_slot(lock_items)
+
+    def _try_candidates(
+        self,
+        context,
+        controller,
+        candidates,
+        current_page: int | None,
+        min_level: int,
+        label_prefix: str = "推薦陣容",
+    ):
+        """依序套用候選推薦陣容，排除已鎖定與未練隊伍，回傳 (levels, role, variant, reason) 或 None。"""
+        best = None
+        last_applied = None
+
+        for owned, completeness, page, row_idx, apply_y, rank_idx in candidates[:MAX_TEAM_TRIALS]:
+            if not self._apply_candidate_row(context, controller, page, apply_y, current_page):
+                break
+            current_page = None  # 點擊一鍵編隊後彈窗已關閉
+            last_applied = (page, row_idx, apply_y)
+
+            levels, role, variant, reason = self._inspect_applied_team(context, controller)
+            if self._is_current_team_locked(context, controller):
+                print(
+                    f"AbyssTeamSelect: [{label_prefix}] 第 {page + 1} 頁第 {row_idx} 隊存在已鎖定角色/裝備，跳過",
+                    flush=True,
+                )
+                continue
+            if not is_team_built(levels, min_level=min_level):
+                print(
+                    f"AbyssTeamSelect: [{label_prefix}] 第 {page + 1} 頁第 {row_idx} 隊練度不足（等級 {levels}），跳過",
+                    flush=True,
+                )
+                continue
+
+            has_dedicated = role not in GENERIC_ROLES
+            score = team_suitability_score(owned, levels, has_dedicated, rank_idx, min_level=min_level)
+            print(
+                f"AbyssTeamSelect: [{label_prefix}] 候選合格第 {page + 1} 頁第 {row_idx} 隊"
+                f"（擁有 {owned}/3、完整度 {completeness}%、等級 {levels}、隊長 {role}/{variant}）",
+                flush=True,
+            )
+
+            record = (score, page, row_idx, apply_y, levels, role, variant, reason)
+            if best is None or score > best[0]:
+                best = record
+
+            if owned == 3 and is_team_built(levels, min_level=min_level):
+                break
+
+        if best is None:
+            return None
+
+        _, b_page, b_row, b_apply_y, levels, role, variant, reason = best
+        if last_applied != (b_page, b_row, b_apply_y):
+            print(
+                f"AbyssTeamSelect: [{label_prefix}] 切回最佳候選第 {b_page + 1} 頁第 {b_row} 隊（等級 {levels}）",
+                flush=True,
+            )
+            self._apply_candidate_row(context, controller, b_page, b_apply_y, current_page)
+            levels, role, variant, reason = self._inspect_applied_team(context, controller)
+        return levels, role, variant, reason
+
+    def _select_unlocked_preset(
+        self,
+        context,
+        controller,
+        tried_keys: set[str],
+        min_level: int,
+    ):
+        """掃描「預設隊伍」各分頁，尋找第一個未鎖定且有隊員的編隊並套用。"""
+        self._close_dialog_if_open(context, controller)
+        self._click(context, *PRESET_ENTRY_POINT, wait_s=1.2)
+        in_preset_view = True
+        backup = None  # (page, slot_idx, cx, cy, levels, role, variant, reason)
+        last_applied_slot = None
+
+        for page in range(3):
+            if not in_preset_view:
+                self._click(context, *PRESET_ENTRY_POINT, wait_s=1.2)
+                in_preset_view = True
+                for _ in range(page):
+                    controller.post_swipe(640, 540, 640, 200, 450).wait()
+                    time.sleep(0.8)
+            elif page > 0:
+                controller.post_swipe(640, 540, 640, 200, 450).wait()
+                time.sleep(0.8)
+
+            image = controller.post_screencap().wait().get()
+            items = self._ocr(context, image, PRESET_LIST_ROI)
+
+            for slot_idx, ((rx, ry, rw, rh), (cx, cy)) in enumerate(PRESET_CARD_REGIONS):
+                card_items = []
+                for item in items:
+                    bx, by, bw, bh = item.get("box", (0, 0, 0, 0))
+                    icx = bx + bw / 2.0
+                    icy = by + bh / 2.0
+                    if rx <= icx <= rx + rw and ry <= icy <= ry + rh:
+                        card_items.append(item)
+                if not card_items:
+                    continue
+
+                card_texts = [str(i.get("text", "") or "") for i in card_items]
+                if not any("LV" in t.upper() for t in card_texts):
+                    continue
+                if team_has_locked_slot(card_items):
+                    continue
+
+                title_items = [
+                    i for i in card_items if "LV" not in str(i.get("text", "") or "").upper()
+                ]
+                title_items.sort(key=lambda i: i.get("box", (0, 0, 0, 0))[1])
+                title_text = title_items[0]["text"] if title_items else f"p{page}_s{slot_idx}"
+                card_key = compare_key(title_text) or f"p{page}_s{slot_idx}"
+                if card_key in tried_keys:
+                    continue
+                tried_keys.add(card_key)
+
+                if not in_preset_view:
+                    self._click(context, *PRESET_ENTRY_POINT, wait_s=1.2)
+                    for _ in range(page):
+                        controller.post_swipe(640, 540, 640, 200, 450).wait()
+                        time.sleep(0.8)
+
+                self._click(context, cx, cy, wait_s=0.6)
+                self._click(context, *PRESET_USE_POINT, wait_s=1.5)
+                in_preset_view = False
+                last_applied_slot = (page, slot_idx)
+
+                levels, role, variant, reason = self._inspect_applied_team(context, controller)
+                if self._is_current_team_locked(context, controller):
+                    print(
+                        f"AbyssTeamSelect: 預設編隊「{title_text}」含已鎖定角色/裝備，跳過",
+                        flush=True,
+                    )
+                    continue
+                if levels and len(levels) < 2:
+                    continue
+
+                if is_team_built(levels, min_level=min_level):
+                    print(
+                        f"AbyssTeamSelect: 已切換至未鎖定預設編隊「{title_text}」（等級 {levels}）",
+                        flush=True,
+                    )
+                    return levels, role, variant, reason
+                if backup is None:
+                    backup = (page, slot_idx, cx, cy, levels, role, variant, reason)
+
+        if backup is not None:
+            b_page, b_slot, b_cx, b_cy, levels, role, variant, reason = backup
+            if last_applied_slot != (b_page, b_slot):
+                if not in_preset_view:
+                    self._click(context, *PRESET_ENTRY_POINT, wait_s=1.2)
+                    in_preset_view = True
+                else:
+                    # 確保從第 0 頁開始翻頁
+                    self._click(context, *PRESET_BACK_POINT, wait_s=0.8)
+                    self._click(context, *PRESET_ENTRY_POINT, wait_s=1.2)
+                for _ in range(b_page):
+                    controller.post_swipe(640, 540, 640, 200, 450).wait()
+                    time.sleep(0.8)
+                self._click(context, b_cx, b_cy, wait_s=0.6)
+                self._click(context, *PRESET_USE_POINT, wait_s=1.5)
+                in_preset_view = False
+                levels, role, variant, reason = self._inspect_applied_team(context, controller)
+            if in_preset_view:
+                self._click(context, *PRESET_BACK_POINT, wait_s=1.0)
+            return levels, role, variant, reason
+
+        if in_preset_view:
+            self._click(context, *PRESET_BACK_POINT, wait_s=1.0)
+        return None
+
     def _run(self, context, params=None):
         params = params or {}
         target_node = params.get("target_node") or TARGET_DYNAMIC_NODE
         stop_nodes = params.get("stop_nodes")
         min_level = int(params.get("min_level", MIN_BUILT_LEVEL))
+        self._min_completeness = int(params.get("min_completeness", MIN_COMPLETENESS))
         require_full_weapons = bool(params.get("require_full_weapons", True))
         fallback_preset = str(params.get("fallback_preset") or DEFAULT_FALLBACK_PRESET)
         controller = context.tasker.controller
 
+        chosen = None
         first_page_image = self._open_dialog(context, controller)
         if first_page_image is None:
             print("AbyssTeamSelect: 未能打开推荐阵容弹窗，嘗試切換預設編隊", flush=True)
-            self._select_fallback_preset(context, controller, fallback_preset)
-            levels, role, variant, reason = self._inspect_applied_team(context, controller)
         else:
             candidates = self._scan_candidates(
                 context, controller, first_page_image, require_full_weapons=require_full_weapons
             )
-            # 掃描完後目前停在 page 1
-            current_page = 1
-            best = None
-            last_applied = None
+            chosen = self._try_candidates(
+                context, controller, candidates, current_page=1, min_level=min_level
+            )
 
-            for owned, completeness, page, row_idx, apply_y, rank_idx in candidates[:MAX_TEAM_TRIALS]:
-                if not self._apply_candidate_row(context, controller, page, apply_y, current_page):
-                    break
-                current_page = None  # 點擊一鍵編隊後彈窗已關閉
-                last_applied = (page, row_idx, apply_y)
+        if chosen is not None:
+            levels, role, variant, reason = chosen
+        else:
+            print(
+                f"AbyssTeamSelect: 無任何推薦陣容同時滿足「角色齊全＋武器齊全＋練度達標」，回退至預設編隊「{fallback_preset}」",
+                flush=True,
+            )
+            self._select_fallback_preset(context, controller, fallback_preset)
+            levels, role, variant, reason = self._inspect_applied_team(context, controller)
 
-                levels, role, variant, reason = self._inspect_applied_team(context, controller)
-                if not is_team_built(levels, min_level=min_level):
-                    print(
-                        f"AbyssTeamSelect: 第 {page + 1} 頁第 {row_idx} 隊練度不足（等級 {levels}），跳過",
-                        flush=True,
-                    )
-                    continue
-
-                has_dedicated = role not in GENERIC_ROLES
-                score = team_suitability_score(owned, levels, has_dedicated, rank_idx, min_level=min_level)
+            if self._is_current_team_locked(context, controller):
                 print(
-                    f"AbyssTeamSelect: 候選合格第 {page + 1} 頁第 {row_idx} 隊"
-                    f"（擁有 3/3、武器齊全、完整度 {completeness}%、等級 {levels}、隊長 {role}/{variant}）",
+                    f"AbyssTeamSelect: 預設編隊「{fallback_preset}」含已鎖定角色/裝備，嘗試其他預設編隊",
                     flush=True,
                 )
-
-                record = (score, page, row_idx, apply_y, levels, role, variant, reason)
-                if best is None or score > best[0]:
-                    best = record
-
-                # 第一個角色＋武器皆齊全且練度達標的隊伍直接採用
-                if owned == 3 and is_team_built(levels, min_level=min_level):
-                    break
-
-            if best is not None:
-                _, b_page, b_row, b_apply_y, levels, role, variant, reason = best
-                if last_applied != (b_page, b_row, b_apply_y):
+                tried_keys = {compare_key(fallback_preset)} if compare_key(fallback_preset) else set()
+                preset_hit = self._select_unlocked_preset(context, controller, tried_keys, min_level)
+                if preset_hit is not None:
+                    levels, role, variant, reason = preset_hit
+                elif require_full_weapons:
                     print(
-                        f"AbyssTeamSelect: 切回最佳候選第 {b_page + 1} 頁第 {b_row} 隊（等級 {levels}）",
+                        "AbyssTeamSelect: 無未鎖定預設編隊，嘗試放寬武器完整度重新篩選推薦陣容",
                         flush=True,
                     )
-                    self._apply_candidate_row(context, controller, b_page, b_apply_y, current_page)
-                    levels, role, variant, reason = self._inspect_applied_team(context, controller)
-            else:
-                print(
-                    f"AbyssTeamSelect: 無任何推薦陣容同時滿足「角色齊全＋武器齊全＋練度達標」，回退至預設編隊「{fallback_preset}」",
-                    flush=True,
-                )
-                self._select_fallback_preset(context, controller, fallback_preset)
-                levels, role, variant, reason = self._inspect_applied_team(context, controller)
+                    relaxed_img = self._open_dialog(context, controller)
+                    if relaxed_img is not None:
+                        relaxed_candidates = self._scan_candidates(
+                            context, controller, relaxed_img, require_full_weapons=False
+                        )
+                        relaxed_hit = self._try_candidates(
+                            context,
+                            controller,
+                            relaxed_candidates,
+                            current_page=1,
+                            min_level=min_level,
+                            label_prefix="放寬武器推薦",
+                        )
+                        if relaxed_hit is not None:
+                            levels, role, variant, reason = relaxed_hit
+
+                if self._is_current_team_locked(context, controller):
+                    print(
+                        "AbyssTeamSelect: 所有預設與推薦編隊皆含已鎖定角色/裝備，停止出擊避免死循環",
+                        flush=True,
+                    )
+                    return False
 
         print(f"AbyssTeamSelect: 最終採用 -> {role}/{variant}，等級 {levels}（{reason}）", flush=True)
 
