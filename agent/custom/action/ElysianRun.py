@@ -530,7 +530,7 @@ class ElysianRun(CustomAction):
                 self.motion.walk(self.context,max(-65,min(65,int((cx-640)*.35))))
                 self.nav_steps+=1
             else:
-                if self.target and self.target["box"][2] < 100 and self.lost_frames <= 2:
+                if self.target and (self.target["box"][2] < 100 or self.target.get("cls_index") in (10, 13)) and self.lost_frames <= 2:
                     self.phase("保持接近方向", "转向后目标被角色遮挡，先向前短走")
                     self.motion.walk(self.context,0,.5)
                     self.stop_event.wait(.65)
@@ -543,7 +543,7 @@ class ElysianRun(CustomAction):
                     self.frame_lost+=1;self.nav_steps+=1
                     return
                 self.frame_target=None
-                if (self.target and self.target["box"][2] >= 100 and self.lost_frames >= 3) or (self.turns and self.turns % 8 == 0):
+                if (self.target and self.target["box"][2] >= 100 and self.lost_frames >= 3) or (not self.target and self.turns and self.turns % 8 == 0):
                     if self.nav_recoveries >= 4: raise RunHalt("贴门恢复 4 次仍未读到门名，现场已保存")
                     # 小门框被岩柱遮住时，旧目标也必须释放；单纯转动视角无法脱离碰撞。
                     self.phase("恢复走门", "清除丢失目标，后退横移离开遮挡后重新识别")
